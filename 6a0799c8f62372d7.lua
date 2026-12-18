@@ -7,8 +7,6 @@ local camera_kind = '465f4895f3dc98d1'
 local max_option, wheel_option = 'first_person_zoom.max_zoom', 'first_person_zoom.mouse_wheel_zoom'
 local previous_max_option = 'first_person_zoom.max_zoom_choice'
 local remember_option = 'first_person_zoom.remember_per_weapon'
-local sensitivity_option = 'first_person_zoom.scope_sensitivity_enabled'
-local custom_sensitivity_option = 'first_person_zoom.scope_sensitivity_custom'
 local zoom_in, zoom_out = 'first_person_zoom.zoom_in', 'first_person_zoom.zoom_out'
 local fov_tolerance = 0.0001
 
@@ -29,9 +27,9 @@ local function call(path, ...)
 end
 
 local ctx, options, bindings
-local registered_options, next_options_check = {}, nil
+local registered_options, next_options_check, next_options_poll = {}, nil, 0
+local setting_values = {}
 local aim, write
-local sensitivity_write, sensitivity_probe_blocked
 local remembered, hub_epoch = {}
 local native_until = 0
 local world, world_time, mission_since
@@ -77,41 +75,7 @@ local function same_world(main, now)
         and (type(now) ~= 'number' or type(world_time) ~= 'number' or now >= world_time)
 end
 
-local scope_setting_paths = {
-    { 'mouse_scope_sensitivity' },
-    { 'settings', 'mouse_scope_sensitivity' },
-    { 'input_settings', 'settings', 'mouse_scope_sensitivity' },
-}
-
-local function scope_sensitivity(path)
-    local value = call('Application.user_setting', unpack(path))
-    if type(value) == 'number' and value >= 0 and value < math.huge then return value end
-end
-
-local function set_scope_sensitivity(path, value)
-    local args = {}
-    for i, key in ipairs(path) do args[i] = key end
-    args[#args + 1] = value
-    call('Application.set_user_setting', unpack(args))
-    return scope_sensitivity(path)
-end
-
-local function same_sensitivity(a, b)
-    return type(a) == 'number' and math.abs(a - b) <= math.max(0.0000001, math.abs(b) * 0.00001)
-end
-
-local function restore_sensitivity()
-    local old = sensitivity_write
-    sensitivity_write = nil
-    if not old or not same_sensitivity(scope_sensitivity(old.path), old.value) then return end
-    if not same_sensitivity(set_scope_sensitivity(old.path, old.baseline), old.baseline) then
-        sensitivity_write = old
-        log_once('scope_restore_failed', name .. ' 无法确认开镜灵敏度已恢复。')
-    end
-end
-
 local function restore_zoom()
-    restore_sensitivity()
     local old = write
     write = nil
     if not old or call('Application.main_world') ~= world then return end
@@ -325,115 +289,69 @@ local function install_render_hook()
     render_hook = { wrapper = wrapper, previous = previous }
 end
 
-local function option(id)
-    local entry = registered_options[id]
-    if entry and entry.watching then return entry.value end
-    if options then
-        local ok, value = pcall(options.get, id)
-        if ok and value ~= nil then return value end
-    end
-    if entry then return entry.value end
-end
-
 local function zoom_value(value)
     local number = tonumber(value) or (type(value) == 'string' and tonumber(value:match('^%s*(%d+%.?%d*)')))
     if number and number == number then return math.max(1, math.min(10, number)) end
 end
 
-local function sensitivity_id(quarter)
-    return 'first_person_zoom.scope_sensitivity_' .. quarter
-end
-
-local function default_sensitivity_percent(quarter)
-    return math.floor(4000 / quarter + 0.5) / 10
-end
-
 local option_specs = {
-    { id = max_option, type = 'slider', label = '额外倍率上限', default = 3, min = 1, max = 10, step = 0.25,
+    { id = max_option, key = 'max_zoom', type = 'slider', label = '额外倍率上限',
+        default = 3, min = 1, max = 10, step = 0.25,
         description = '以当前原生瞄具倍率为 1 倍。' },
-    { id = wheel_option, type = 'toggle', label = '滚轮调整倍率', default = false,
-        description = '第一人称瞄准时用滚轮调整额外倍率。' },
-    { id = remember_option, type = 'toggle', label = '按武器记忆倍率', default = false,
-        description = '同一任务中，再次使用同一把武器时恢复其上次的额外倍率。' },
-    { id = sensitivity_option, type = 'toggle', label = '临时调整开镜灵敏度（实验）', default = false,
-        description = '额外放大时试用引擎设置接口。退出开镜后恢复原值。' },
-    { id = custom_sensitivity_option, type = 'toggle', label = '使用自定义倍率灵敏度', default = false,
-        description = '关闭时按额外倍率的倒数自动计算。' },
+    { id = wheel_option, key = 'mouse_wheel_zoom', type = 'toggle', label = '滚轮调整倍率',
+        default = false, description = '第一人称瞄准时用滚轮调整额外倍率。' },
+    { id = remember_option, key = 'remember_per_weapon', type = 'toggle', label = '按武器记忆倍率',
+        default = false, description = '同一任务中，再次使用同一把武器时恢复其上次的额外倍率。' },
 }
 
-for quarter = 5, 40 do
-    local group = math.floor((quarter - 5) / 12)
-    local group_min = (5 + 12 * group) / 4
-    local group_max = (16 + 12 * group) / 4
-    option_specs[#option_specs + 1] = {
-        id = sensitivity_id(quarter), type = 'slider',
-        label = string.format('%g 倍灵敏度（%%）', quarter / 4),
-        mod = string.format('%s · 灵敏度 %g–%g 倍', name, group_min, group_max),
-        mod_id = owner .. '/sensitivity/' .. (group + 1),
-        default = default_sensitivity_percent(quarter), min = 1, max = 200, step = 0.1,
-        description = '相对于该武器当前原生开镜灵敏度的百分比。',
-    }
+local function setting_value(spec, value)
+    if spec.type == 'slider' then return zoom_value(value) end
+    if type(value) == 'boolean' then return value end
 end
 
-local function sensitivity_factor(magnification)
-    if option(custom_sensitivity_option) ~= true then return 1 / magnification end
-    local quarter = math.max(5, math.min(40, math.floor(magnification * 4 + 0.5)))
-    local percent = tonumber(option(sensitivity_id(quarter)))
-    if not percent or percent ~= percent then percent = default_sensitivity_percent(quarter) end
-    return math.max(1, math.min(200, percent)) / 100
+local function saved_setting(spec)
+    if ctx and type(ctx.settings) == 'table' then
+        return setting_value(spec, ctx.settings[spec.key])
+    end
 end
 
-local function apply_sensitivity(magnification)
-    if option(sensitivity_option) ~= true then
-        sensitivity_probe_blocked = nil
-        restore_sensitivity()
-        return
-    end
-    if sensitivity_probe_blocked then return end
+local function read_menu(api, spec)
+    local ok, value = pcall(api.get, spec.id)
+    if ok then return setting_value(spec, value) end
+end
 
-    local path, baseline
-    if sensitivity_write then
-        path, baseline = sensitivity_write.path, sensitivity_write.baseline
-        if not same_sensitivity(scope_sensitivity(path), sensitivity_write.value) then
-            sensitivity_write, sensitivity_probe_blocked = nil, true
-            log_once('scope_setting_changed', name .. ' 检测到开镜灵敏度由外部改动，已暂停临时调整。')
-            return
-        end
-    else
-        for _, candidate in ipairs(scope_setting_paths) do
-            baseline = scope_sensitivity(candidate)
-            if baseline ~= nil then path = candidate; break end
-        end
-        if not path then
-            sensitivity_probe_blocked = true
-            log_once('scope_setting_missing', name .. ' 引擎没有返回可恢复的 mouse_scope_sensitivity，缩放继续使用原生灵敏度。')
-            return
-        end
-    end
+local function record_setting(entry, value)
+    local spec = entry.spec
+    value = setting_value(spec, value)
+    if value == nil then return end
+    entry.observed = value
+    if setting_values[spec.id] == value then return end
+    setting_values[spec.id] = value
 
-    local target = baseline * sensitivity_factor(magnification)
-    local previous = sensitivity_write and sensitivity_write.value or baseline
-    if same_sensitivity(previous, target) then return end
-    local actual = set_scope_sensitivity(path, target)
-    if actual and not same_sensitivity(actual, baseline) then
-        sensitivity_write = { path = path, baseline = baseline, value = actual }
-    else
-        sensitivity_write = nil
+    local ok, result
+    if ctx and type(ctx.set) == 'function' then
+        ok, result = pcall(ctx.set, spec.key, value)
     end
-    if not same_sensitivity(actual, target) then
-        restore_sensitivity()
-        sensitivity_probe_blocked = true
-        log_once('scope_setting_refused', name .. ' 引擎未确认临时的开镜灵敏度，已停止自动调整。')
-    else
-        log_once('scope_setting_probe', string.format('%s 已读回 %s 的临时值（%g → %g），实际瞄准响应仍需实测。',
-            name, table.concat(path, '.'), baseline, actual))
+    if not ok or result == false then
+        log_once(spec.id .. '.save', name .. ' 无法保存设置 ' .. spec.key .. '。')
     end
+end
+
+local function poll_options()
+    if not options then return end
+    for _, entry in pairs(registered_options) do
+        local value = read_menu(options, entry.spec)
+        if value ~= nil and value ~= entry.observed then record_setting(entry, value) end
+    end
+end
+
+local function option(id)
+    return setting_values[id]
 end
 
 local function usable_options(api)
     return type(api) == 'table' and tonumber(api.api) == 1
         and type(api.register_option) == 'function' and type(api.get) == 'function'
-        and type(api.on_change) == 'function'
 end
 
 local function find_options()
@@ -457,33 +375,38 @@ local function register_options()
     for _, spec in ipairs(option_specs) do
         local id = spec.id
         if not registered_options[id] then
-            local default = spec.default
-            if id == max_option then
-                local read, saved = pcall(api.get, previous_max_option)
-                if read then default = zoom_value(saved) or default end
+            local saved = saved_setting(spec)
+            local default = saved
+            if default == nil then default = read_menu(api, spec) end
+            if default == nil and id == max_option then
+                local read, legacy = pcall(api.get, previous_max_option)
+                if read then default = zoom_value(legacy) end
             end
+            if default == nil then default = spec.default end
+
             local called, accepted, reason = pcall(api.register_option, id, {
                 type = spec.type, label = spec.label, description = spec.description,
                 default = default, min = spec.min, max = spec.max, step = spec.step,
-                mod = spec.mod or name, mod_id = spec.mod_id or owner,
+                mod = name, mod_id = owner,
             })
             if called and accepted == true then
-                local entry = { value = default }
-                local read, saved = pcall(api.get, id)
-                if read and saved ~= nil then entry.value = saved end
+                local current = read_menu(api, spec)
+                if saved ~= nil and saved ~= current and type(api.set) == 'function' then
+                    pcall(api.set, id, saved)
+                    current = read_menu(api, spec)
+                end
+
+                setting_values[id] = default
+                local entry = { spec = spec, observed = current }
                 registered_options[id] = entry
-                local bound, result = pcall(api.on_change, id, function(value)
-                    if registered_options[id] == entry and entry.value ~= value then
-                        entry.value = value
-                        if id == sensitivity_option then sensitivity_probe_blocked = nil end
-                        if id == max_option and ctx and type(ctx.log) == 'function' then
-                            pcall(ctx.log, name .. ' 额外倍率上限已设为 ' .. tostring(value) .. ' 倍。')
+                if type(api.on_change) == 'function' then
+                    local initializing = true
+                    pcall(api.on_change, id, function(value)
+                        if not initializing and registered_options[id] == entry then
+                            record_setting(entry, value)
                         end
-                    end
-                end)
-                entry.watching = bound and result ~= false
-                if not entry.watching then
-                    log_once(id .. '.on_change', name .. ' 无法订阅设置变动，将直接读取该设置。')
+                    end)
+                    initializing = false
                 end
             else
                 all_registered = false
@@ -532,6 +455,10 @@ end
 local function update(_, dt)
     elapsed = elapsed + (type(dt) == 'number' and math.max(0, dt) or 0)
     if next_options_check and elapsed >= next_options_check then register_options() end
+    if elapsed >= next_options_poll then
+        next_options_poll = elapsed + 0.25
+        poll_options()
+    end
     install_render_hook()
     local remember_zoom = option(remember_option) == true
     if not remember_zoom and next(remembered) then remembered = {} end
@@ -569,13 +496,17 @@ local function update(_, dt)
         return
     else
         log_once('zoom', name .. ' 已应用额外缩放。')
-        apply_sensitivity(aim.magnification)
     end
     if remember_zoom then remembered[weapon] = aim.magnification > 1 and aim.magnification or nil end
 end
 
 local function enable(context)
     ctx = context
+    for _, spec in ipairs(option_specs) do
+        local value = saved_setting(spec)
+        if value == nil then value = spec.default end
+        setting_values[spec.id] = value
+    end
     register_options()
     bindings = rawget(_G, 'ModBindingsMenu')
     if type(bindings) == 'table' and type(bindings.register_binding) == 'function'
@@ -588,21 +519,22 @@ local function enable(context)
 end
 
 local function disable()
+    poll_options()
     clear_zoom()
     if render_hook and rawget(_G, 'render') == render_hook.wrapper then
         rawset(_G, 'render', render_hook.previous)
     end
     render_hook, ctx, options, bindings = nil, nil, nil, nil
-    registered_options, next_options_check = {}, nil
+    registered_options, next_options_check, next_options_poll = {}, nil, 0
+    setting_values = {}
     world, world_time, mission_since = nil, nil, nil
     camera_units, scan = nil, nil
     remembered, hub_epoch, native_until = {}, nil, 0
-    sensitivity_probe_blocked = nil
 end
 
 return {
     name = name,
-    version = '0.2.3-mdl3',
+    version = '0.2.4-mdl3',
     author = 'SirJose501',
     description = 'Extra first-person zoom with per-weapon memory. Requires HD2 Data Hub.',
     on_enable = enable,
